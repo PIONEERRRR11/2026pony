@@ -1,0 +1,1316 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Voxel Architect</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800&display=swap" rel="stylesheet">
+    <style>
+      body {
+        margin: 0;
+        overflow: hidden;
+        font-family: 'Nunito', sans-serif;
+        background-color: #f0f2f5;
+      }
+    </style>
+    <!-- Babel for in-browser JSX/TS transpilation -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@^19.2.0",
+    "react-dom/client": "https://esm.sh/react-dom@^19.2.0/client",
+    "lucide-react": "https://esm.sh/lucide-react@^0.553.0",
+    "three": "https://esm.sh/three@^0.181.1",
+    "three/": "https://esm.sh/three@^0.181.1/",
+    "@google/genai": "https://esm.sh/@google/genai@^1.29.1",
+    "react-dom/": "https://esm.sh/react-dom@^19.2.4/",
+    "react/": "https://esm.sh/react@^19.2.4/"
+  }
+}
+</script>
+<link rel="stylesheet" href="/index.css">
+</head>
+  <body>
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module" data-presets="react,typescript">
+    import React, { useEffect, useRef, useState } from 'react';
+    import ReactDOM from 'react-dom/client';
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls';
+    import { GoogleGenAI, Type } from "@google/genai";
+    import { 
+        Box, Sparkles, Play, Pause, Loader2, RotateCcw, 
+        X, FileJson, Upload, Copy, Check, Wand2, Hammer 
+    } from 'lucide-react';
+
+    // --- Polyfill for process.env ---
+    if (typeof process === 'undefined') {
+        window.process = { env: { API_KEY: '' } };
+    }
+
+    // --- TYPES ---
+    // Converted from enum to const object to prevent ReferenceError
+    const AppState = {
+        STABLE: 'STABLE',
+        DISMANTLING: 'DISMANTLING',
+        REBUILDING: 'REBUILDING'
+    };
+
+    interface VoxelData {
+        x: number;
+        y: number;
+        z: number;
+        color: number;
+    }
+
+    interface SimulationVoxel {
+        id: number;
+        x: number;
+        y: number;
+        z: number;
+        color: THREE.Color;
+        vx: number;
+        vy: number;
+        vz: number;
+        rx: number;
+        ry: number;
+        rz: number;
+        rvx: number;
+        rvy: number;
+        rvz: number;
+    }
+
+    interface RebuildTarget {
+        x: number;
+        y: number;
+        z: number;
+        delay: number;
+        isRubble?: boolean;
+    }
+
+    interface SavedModel {
+        name: string;
+        data: VoxelData[];
+        baseModel?: string;
+    }
+
+    // --- CONSTANTS ---
+    const COLORS = {
+        DARK: 0x4A3728,
+        LIGHT: 0x654321,
+        WHITE: 0xF0F0F0,
+        GOLD: 0xFFD700,
+        BLACK: 0x111111,
+        WOOD: 0x3B2F2F,
+        GREEN: 0x228B22,
+        TALON: 0xE5C100,
+        RED: 0xFF4757,     
+        LIGHT_RED: 0xFF6B81,
+        PINK: 0xFFA7C4,    
+        LIGHT_BLUE: 0xA6E7FF, 
+        HOOF: 0x2F3542,    
+        SKIN: 0xFFDFC4,    
+        BLUE: 0x3498DB,    
+        JEANS: 0x2C3E50,   
+        BROWN: 0x5D4037,   
+    };
+
+    const CONFIG = {
+        VOXEL_SIZE: 1,
+        FLOOR_Y: -12,
+        BG_COLOR: 0xffedd5, 
+    };
+
+    // --- GENERATORS ---
+    function setBlock(map, x, y, z, color) {
+        const rx = Math.round(x);
+        const ry = Math.round(y);
+        const rz = Math.round(z);
+        const key = `${rx},${ry},${rz}`;
+        map.set(key, { x: rx, y: ry, z: rz, color });
+    }
+
+    function generateSphere(map, cx, cy, cz, r, col, sy = 1) {
+        const r2 = r * r;
+        const xMin = Math.floor(cx - r);
+        const xMax = Math.ceil(cx + r);
+        const yMin = Math.floor(cy - r * sy);
+        const yMax = Math.ceil(cy + r * sy);
+        const zMin = Math.floor(cz - r);
+        const zMax = Math.ceil(cz + r);
+
+        for (let x = xMin; x <= xMax; x++) {
+            for (let y = yMin; y <= yMax; y++) {
+                for (let z = zMin; z <= zMax; z++) {
+                    const dx = x - cx;
+                    const dy = (y - cy) / sy;
+                    const dz = z - cz;
+                    if (dx * dx + dy * dy + dz * dz <= r2) {
+                        const colorToUse = typeof col === 'function' ? col() : col;
+                        setBlock(map, x, y, z, colorToUse);
+                    }
+                }
+            }
+        }
+    }
+
+    function drawHeart(map, x, y, z) {
+        const coords = [
+            [-1, 1], [1, 1],
+            [-2, 0], [-1, 0], [0, 0], [1, 0], [2, 0],
+            [-1, -1], [0, -1], [1, -1],
+            [0, -2]
+        ];
+        coords.forEach(([dx, dy]) => {
+            setBlock(map, x + dx, y + dy, z, COLORS.PINK);
+        });
+        coords.forEach(([dx, dy]) => {
+            setBlock(map, x + dx, y + dy, z + 1, COLORS.WHITE);
+        });
+        setBlock(map, x + 1, y + 1, z + 1, COLORS.PINK);
+    }
+
+    function drawMoneyStack(map, cx, cy, cz) {
+        const WRAPPER = COLORS.PINK;
+        const GOLD = COLORS.GOLD;
+        const width = 15; 
+        const height = 4;
+        const depth = 7;
+        const xStart = Math.round(cx - width / 2);
+        const zStart = Math.round(cz - depth / 2);
+        
+        for (let i = 0; i < width; i++) {
+            for (let j = 0; j < height; j++) {
+                for (let k = 0; k < depth; k++) {
+                    let color = WRAPPER; 
+                    if (j === 0 || j === height - 1) color = WRAPPER;
+                    if (k === 0 || k === depth - 1) color = WRAPPER;
+                    setBlock(map, xStart + i, cy + j, zStart + k, color);
+                }
+            }
+        }
+
+        const topY = cy + height - 1;
+        const symbolCoords = [
+            [-2, -3], [2, -3],
+            [-1, -2], [1, -2],
+            [0, -1],
+            [-2, 0], [-1, 0], [0, 0], [1, 0], [2, 0], 
+            [0, 1], 
+            [-2, 2], [-1, 2], [0, 2], [1, 2], [2, 2], 
+            [0, 3] 
+        ];
+
+        symbolCoords.forEach(([dx, dz]) => {
+            setBlock(map, cx + dx, topY, cz + dz, GOLD);
+        });
+        
+        setBlock(map, cx + 5, cy, cz + 3, WRAPPER); 
+        setBlock(map, cx - 5, cy, cz - 3, WRAPPER); 
+        setBlock(map, cx + 2, cy, cz - 4, GOLD);
+    }
+
+    const Generators = {
+        Pony: () => {
+            const map = new Map();
+            const RED = COLORS.RED;
+            const LIGHT_RED = COLORS.LIGHT_RED;
+            const PINK = COLORS.PINK;
+            const LIGHT_BLUE = COLORS.LIGHT_BLUE;
+            const HOOF = COLORS.WHITE;
+            const WHITE = COLORS.WHITE;
+            const BLACK = COLORS.BLACK;
+            const GREEN = COLORS.GREEN;
+            
+            const CX = 0; 
+            const CY = CONFIG.FLOOR_Y + 1;
+            const CZ = 0;
+
+            const mixRed = () => {
+                 const rand = Math.random();
+                 if (rand > 0.9) return PINK;       
+                 if (rand > 0.75) return LIGHT_RED; 
+                 return RED;                        
+            };
+
+            for (let x = -14; x <= 14; x++) {
+                for (let z = -14; z <= 14; z++) {
+                    if (x * x + z * z <= 160) { 
+                        const yOffset = Math.random() > 0.8 ? 1 : 0; 
+                        setBlock(map, CX + x, CY - 1 + yOffset, CZ + z, GREEN);
+                    }
+                }
+            }
+
+            [[-3.5, -4.5], [3.5, -4.5], [-3.5, 4.5], [3.5, 4.5]].forEach(([dx, dz]) => {
+                const shiftX = -1; 
+                for(let y=0; y<9; y++) { 
+                    const color = y < 2 ? HOOF : mixRed();
+                    setBlock(map, CX+dx+shiftX, CY+y, CZ+dz, color);
+                    setBlock(map, CX+dx+1+shiftX, CY+y, CZ+dz, color); 
+                    setBlock(map, CX+dx+shiftX, CY+y, CZ+dz+1, color);
+                    setBlock(map, CX+dx+1+shiftX, CY+y, CZ+dz+1, color);
+                }
+            });
+
+            for(let z=-6; z<=6; z++) {
+                generateSphere(map, CX, CY + 10, CZ + z, 5.5, mixRed, 0.95);
+            }
+
+            for(let i=0; i<8; i++) {
+                generateSphere(map, CX, CY + 13 + i, CZ - 5.5, 3.2, mixRed);
+                generateSphere(map, CX, CY + 13 + i, CZ - 3.5, 2.0, LIGHT_BLUE);
+            }
+
+            const HY = CY + 20;
+            const HZ = CZ - 7;
+            generateSphere(map, CX, HY, HZ, 4.5, mixRed); 
+            
+            generateSphere(map, CX, HY - 2, HZ - 4.5, 2.8, PINK);
+            
+            setBlock(map, CX - 1, HY - 2, HZ - 6, BLACK); 
+            setBlock(map, CX + 1, HY - 2, HZ - 6, BLACK);
+
+            map.delete(`${CX - 1},${HY - 2},${HZ - 7}`);
+            map.delete(`${CX + 1},${HY - 2},${HZ - 7}`);
+            map.delete(`${CX - 1},${HY - 2},${HZ - 8}`);
+            map.delete(`${CX + 1},${HY - 2},${HZ - 8}`);
+
+            generateSphere(map, CX - 3, HY + 1, HZ - 2.5, 1.2, WHITE);
+            generateSphere(map, CX + 3, HY + 1, HZ - 2.5, 1.2, WHITE);
+            
+            setBlock(map, CX - 4, HY + 1, HZ - 3, BLACK);
+            setBlock(map, CX + 4, HY + 1, HZ - 3, BLACK);
+
+            setBlock(map, CX - 3, HY + 5, HZ, mixRed());
+            setBlock(map, CX - 3, HY + 6, HZ, mixRed());
+            setBlock(map, CX + 3, HY + 5, HZ, mixRed());
+            setBlock(map, CX + 3, HY + 6, HZ, mixRed());
+
+            const TY = CY + 13;
+            const TZ = CZ + 5;
+            for(let i=0; i<12; i++) {
+                 generateSphere(map, CX, TY - i, TZ + 1 + (i*0.5), 2.0, LIGHT_BLUE);
+            }
+
+            drawHeart(map, CX - 10, HY + 2, HZ);       
+            drawMoneyStack(map, CX, CY + 13, CZ + 3);
+
+            return Array.from(map.values());
+        }
+    };
+
+    // --- ENGINE ---
+    class VoxelEngine {
+        container;
+        scene;
+        camera;
+        renderer;
+        controls;
+        instanceMesh = null;
+        dummy = new THREE.Object3D();
+        
+        voxels = [];
+        rebuildTargets = [];
+        rebuildStartTime = 0;
+        
+        initialData = [];
+        
+        state = AppState.STABLE;
+        onStateChange;
+        onCountChange;
+        animationId = 0;
+
+        constructor(
+            container, 
+            onStateChange,
+            onCountChange
+        ) {
+            this.container = container;
+            this.onStateChange = onStateChange;
+            this.onCountChange = onCountChange;
+
+            this.scene = new THREE.Scene();
+            this.scene.fog = new THREE.Fog(CONFIG.BG_COLOR, 60, 140); 
+
+            this.camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+            this.camera.position.set(40, 40, 80);
+
+            this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+            this.renderer.setSize(window.innerWidth, window.innerHeight);
+            this.renderer.shadowMap.enabled = true;
+            this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            container.appendChild(this.renderer.domElement);
+
+            this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+            this.controls.enableDamping = true;
+            this.controls.autoRotate = true;
+            this.controls.autoRotateSpeed = 0.5;
+            this.controls.target.set(0, 5, 0);
+
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
+            this.scene.add(ambientLight);
+
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1.5);
+            dirLight.position.set(50, 80, 30);
+            dirLight.castShadow = true;
+            dirLight.shadow.mapSize.width = 2048;
+            dirLight.shadow.mapSize.height = 2048;
+            this.scene.add(dirLight);
+
+            this.animate = this.animate.bind(this);
+            this.animate();
+        }
+
+        loadInitialModel(data) {
+            this.initialData = JSON.parse(JSON.stringify(data));
+            this.createVoxels(data);
+            this.onCountChange(this.voxels.length);
+            this.state = AppState.STABLE;
+            this.onStateChange(this.state);
+        }
+
+        createVoxels(data) {
+            if (this.instanceMesh) {
+                this.scene.remove(this.instanceMesh);
+                this.instanceMesh.geometry.dispose();
+                if (Array.isArray(this.instanceMesh.material)) {
+                    this.instanceMesh.material.forEach(m => m.dispose());
+                } else {
+                    this.instanceMesh.material.dispose();
+                }
+            }
+
+            this.voxels = data.map((v, i) => {
+                const c = new THREE.Color(v.color);
+                return {
+                    id: i,
+                    x: v.x, y: v.y, z: v.z, color: c,
+                    vx: 0, vy: 0, vz: 0, rx: 0, ry: 0, rz: 0,
+                    rvx: 0, rvy: 0, rvz: 0
+                };
+            });
+
+            const geometry = new THREE.BoxGeometry(CONFIG.VOXEL_SIZE - 0.05, CONFIG.VOXEL_SIZE - 0.05, CONFIG.VOXEL_SIZE - 0.05);
+            const material = new THREE.MeshStandardMaterial({ roughness: 0.8, metalness: 0.1 });
+            this.instanceMesh = new THREE.InstancedMesh(geometry, material, this.voxels.length);
+            this.instanceMesh.castShadow = true;
+            this.instanceMesh.receiveShadow = true;
+            this.scene.add(this.instanceMesh);
+
+            this.draw();
+        }
+
+        draw() {
+            if (!this.instanceMesh) return;
+            this.voxels.forEach((v, i) => {
+                this.dummy.position.set(v.x, v.y, v.z);
+                this.dummy.rotation.set(v.rx, v.ry, v.rz);
+                this.dummy.updateMatrix();
+                this.instanceMesh.setMatrixAt(i, this.dummy.matrix);
+                this.instanceMesh.setColorAt(i, v.color);
+            });
+            this.instanceMesh.instanceMatrix.needsUpdate = true;
+            this.instanceMesh.instanceColor.needsUpdate = true;
+        }
+
+        dismantle() {
+            if (this.state !== AppState.STABLE) return;
+            this.state = AppState.DISMANTLING;
+            this.onStateChange(this.state);
+
+            this.voxels.forEach(v => {
+                v.vx = (Math.random() - 0.5) * 0.8;
+                v.vy = Math.random() * 0.5;
+                v.vz = (Math.random() - 0.5) * 0.8;
+                v.rvx = (Math.random() - 0.5) * 0.2;
+                v.rvy = (Math.random() - 0.5) * 0.2;
+                v.rvz = (Math.random() - 0.5) * 0.2;
+            });
+        }
+
+        rebuildOriginal() {
+            if (this.initialData && this.initialData.length > 0) {
+                const target = JSON.parse(JSON.stringify(this.initialData));
+                this.rebuild(target);
+            }
+        }
+
+        getColorDist(c1, hex2) {
+            const c2 = new THREE.Color(hex2);
+            const r = (c1.r - c2.r) * 0.3;
+            const g = (c1.g - c2.g) * 0.59;
+            const b = (c1.b - c2.b) * 0.11;
+            return Math.sqrt(r * r + g * g + b * b);
+        }
+
+        rebuild(targetModel) {
+            if (this.state === AppState.REBUILDING) return;
+
+            const available = this.voxels.map((v, i) => ({ index: i, color: v.color, taken: false }));
+            const mappings = new Array(this.voxels.length).fill(null);
+
+            targetModel.forEach(target => {
+                let bestDist = 9999;
+                let bestIdx = -1;
+
+                for (let i = 0; i < available.length; i++) {
+                    if (available[i].taken) continue;
+
+                    const d = this.getColorDist(available[i].color, target.color);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        bestIdx = i;
+                        if (d < 0.01) break; 
+                    }
+                }
+
+                if (bestIdx !== -1) {
+                    available[bestIdx].taken = true;
+                    const h = Math.max(0, (target.y - CONFIG.FLOOR_Y) / 15);
+                    mappings[available[bestIdx].index] = {
+                        x: target.x, y: target.y, z: target.z,
+                        delay: h * 800
+                    };
+                }
+            });
+
+            for (let i = 0; i < this.voxels.length; i++) {
+                if (!mappings[i]) {
+                    mappings[i] = {
+                        x: this.voxels[i].x, y: this.voxels[i].y, z: this.voxels[i].z,
+                        isRubble: true, delay: 0
+                    };
+                }
+            }
+
+            this.rebuildTargets = mappings;
+            this.rebuildStartTime = Date.now();
+            this.state = AppState.REBUILDING;
+            this.onStateChange(this.state);
+        }
+
+        updatePhysics() {
+            if (this.state === AppState.DISMANTLING) {
+                this.voxels.forEach(v => {
+                    v.vy -= 0.025; // Gravity
+                    v.x += v.vx; v.y += v.vy; v.z += v.vz;
+                    v.rx += v.rvx; v.ry += v.rvy; v.rz += v.rvz;
+
+                    if (v.y < CONFIG.FLOOR_Y + 0.5) {
+                        v.y = CONFIG.FLOOR_Y + 0.5;
+                        v.vy *= -0.5; v.vx *= 0.9; v.vz *= 0.9;
+                        v.rvx *= 0.8; v.rvy *= 0.8; v.rvz *= 0.8;
+                    }
+                });
+            } else if (this.state === AppState.REBUILDING) {
+                const now = Date.now();
+                const elapsed = now - this.rebuildStartTime;
+                let allDone = true;
+
+                this.voxels.forEach((v, i) => {
+                    const t = this.rebuildTargets[i];
+                    if (t.isRubble) return;
+
+                    if (elapsed < t.delay) {
+                        allDone = false;
+                        return;
+                    }
+
+                    const speed = 0.12;
+                    v.x += (t.x - v.x) * speed;
+                    v.y += (t.y - v.y) * speed;
+                    v.z += (t.z - v.z) * speed;
+                    v.rx += (0 - v.rx) * speed;
+                    v.ry += (0 - v.ry) * speed;
+                    v.rz += (0 - v.rz) * speed;
+
+                    if ((t.x - v.x) ** 2 + (t.y - v.y) ** 2 + (t.z - v.z) ** 2 > 0.01) {
+                        allDone = false;
+                    } else {
+                        v.x = t.x; v.y = t.y; v.z = t.z;
+                        v.rx = 0; v.ry = 0; v.rz = 0;
+                    }
+                });
+
+                if (allDone) {
+                    this.state = AppState.STABLE;
+                    this.onStateChange(this.state);
+                }
+            }
+        }
+
+        animate() {
+            this.animationId = requestAnimationFrame(this.animate);
+            this.controls.update();
+            this.updatePhysics();
+            
+            if (this.state !== AppState.STABLE || this.controls.autoRotate) {
+                this.draw();
+            }
+            
+            this.renderer.render(this.scene, this.camera);
+        }
+
+        handleResize() {
+            if (this.camera && this.renderer) {
+                this.camera.aspect = window.innerWidth / window.innerHeight;
+                this.camera.updateProjectionMatrix();
+                this.renderer.setSize(window.innerWidth, window.innerHeight);
+            }
+        }
+        
+        setAutoRotate(enabled) {
+            if (this.controls) {
+                this.controls.autoRotate = enabled;
+            }
+        }
+
+        getJsonData() {
+            const data = this.voxels.map((v, i) => ({
+                id: i,
+                x: +v.x.toFixed(2),
+                y: +v.y.toFixed(2),
+                z: +v.z.toFixed(2),
+                c: '#' + v.color.getHexString()
+            }));
+            return JSON.stringify(data, null, 2);
+        }
+        
+        getUniqueColors() {
+            const colors = new Set();
+            this.voxels.forEach(v => {
+                colors.add('#' + v.color.getHexString());
+            });
+            return Array.from(colors);
+        }
+
+        cleanup() {
+            cancelAnimationFrame(this.animationId);
+            this.container.removeChild(this.renderer.domElement);
+            this.renderer.dispose();
+        }
+    }
+
+    // --- COMPONENTS ---
+
+    const JsonModal = ({ isOpen, onClose, data = '', isImport = false, onImport }) => {
+        const [importText, setImportText] = useState('');
+        const [error, setError] = useState('');
+        const [isCopied, setIsCopied] = useState(false);
+
+        useEffect(() => {
+            if (isOpen) {
+                setImportText('');
+                setError('');
+                setIsCopied(false);
+            }
+        }, [isOpen]);
+
+        if (!isOpen) return null;
+
+        const handleImportClick = () => {
+            if (!importText.trim()) {
+                setError('Please paste JSON data first.');
+                return;
+            }
+            try {
+                JSON.parse(importText); 
+                if (onImport) {
+                    onImport(importText);
+                    onClose();
+                }
+            } catch (e) {
+                setError('Invalid JSON format. Please check your input.');
+            }
+        };
+
+        const handleCopy = async () => {
+            if (!data) return;
+            try {
+                await navigator.clipboard.writeText(data);
+                setIsCopied(true);
+                setTimeout(() => setIsCopied(false), 2000);
+            } catch (err) {
+                console.error('Failed to copy:', err);
+            }
+        };
+
+        return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/20 backdrop-blur-md p-4 font-sans">
+            <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl flex flex-col h-[70vh] border-4 border-slate-100 animate-in fade-in zoom-in duration-200 scale-95 sm:scale-100">
+                
+                <div className="flex items-center justify-between p-6 border-b border-slate-100">
+                <div className="flex items-center gap-3">
+                    <div className={`p-2 rounded-xl ${isImport ? 'bg-emerald-100 text-emerald-600' : 'bg-blue-100 text-blue-600'}`}>
+                        {isImport ? <Upload size={24} strokeWidth={2.5} /> : <FileJson size={24} strokeWidth={2.5} />}
+                    </div>
+                    <div>
+                        <h2 className="text-xl font-extrabold text-slate-800">
+                            {isImport ? 'Import Blueprint' : 'Copy and share your model'}
+                        </h2>
+                        <p className="text-xs font-bold text-slate-400 uppercase tracking-wide">JSON Format</p>
+                    </div>
+                </div>
+                <button 
+                    onClick={onClose}
+                    className="p-2 rounded-xl bg-slate-100 text-slate-500 hover:bg-slate-200 hover:text-slate-700 transition-colors"
+                >
+                    <X size={24} strokeWidth={3} />
+                </button>
+                </div>
+
+                <div className="flex-1 p-6 overflow-hidden bg-slate-50/50 flex flex-col relative">
+                <textarea 
+                    readOnly={!isImport}
+                    value={isImport ? importText : data}
+                    onChange={isImport ? (e) => setImportText(e.target.value) : undefined}
+                    placeholder={isImport ? "Paste your voxel JSON data here..." : ""}
+                    className={`w-full h-full resize-none bg-white border-2 rounded-xl p-4 font-mono text-xs text-slate-600 focus:outline-none transition-all ${isImport ? 'border-emerald-200 focus:border-emerald-400 focus:ring-4 focus:ring-emerald-100' : 'border-slate-200 focus:border-blue-400 focus:ring-4 focus:ring-blue-100'}`}
+                />
+                
+                {isImport && error && (
+                    <div className="absolute bottom-8 left-8 right-8 bg-rose-100 text-rose-600 px-4 py-2 rounded-lg text-xs font-bold shadow-sm border border-rose-200 animate-in slide-in-from-bottom-2">
+                        {error}
+                    </div>
+                )}
+                </div>
+
+                <div className="p-6 border-t border-slate-100 flex justify-end bg-white rounded-b-3xl gap-3">
+                {isImport ? (
+                    <>
+                        <button 
+                            onClick={onClose}
+                            className="px-6 py-3 text-slate-500 font-bold hover:bg-slate-50 rounded-xl transition-colors"
+                        >
+                            Cancel
+                        </button>
+                        <button 
+                            onClick={handleImportClick}
+                            className="px-6 py-3 bg-emerald-500 text-white text-sm font-bold rounded-xl hover:bg-emerald-600 transition-colors shadow-lg shadow-emerald-500/30 border-b-[4px] border-emerald-700 active:border-b-0 active:translate-y-[4px]"
+                        >
+                            Import Build
+                        </button>
+                    </>
+                ) : (
+                    <>
+                        <button
+                            onClick={handleCopy}
+                            className={`
+                                flex items-center gap-2 px-6 py-3 text-sm font-bold rounded-xl transition-all border-b-[4px] active:border-b-0 active:translate-y-[4px]
+                                ${isCopied 
+                                    ? 'bg-emerald-500 text-white border-emerald-700 shadow-lg shadow-emerald-500/30' 
+                                    : 'bg-blue-500 text-white border-blue-700 shadow-lg shadow-blue-500/30 hover:bg-blue-600'}
+                            `}
+                        >
+                            {isCopied ? <Check size={18} strokeWidth={3} /> : <Copy size={18} strokeWidth={2.5} />}
+                            {isCopied ? 'Copied!' : 'Copy All'}
+                        </button>
+                        <button 
+                            onClick={onClose}
+                            className="px-6 py-3 bg-slate-800 text-white text-sm font-bold rounded-xl hover:bg-slate-900 transition-colors shadow-lg shadow-slate-900/20"
+                        >
+                            Close
+                        </button>
+                    </>
+                )}
+                </div>
+
+            </div>
+            </div>
+        );
+    };
+
+    const PromptModal = ({ isOpen, mode, onClose, onSubmit }) => {
+        const [prompt, setPrompt] = useState('');
+        const [isLoading, setIsLoading] = useState(false);
+        const [error, setError] = useState('');
+
+        useEffect(() => {
+            if (isOpen) {
+            setPrompt('');
+            setError('');
+            setIsLoading(false);
+            }
+        }, [isOpen]);
+
+        if (!isOpen) return null;
+
+        const handleSubmit = async (e) => {
+            e?.preventDefault();
+            if (!prompt.trim() || isLoading) return;
+            
+            setIsLoading(true);
+            setError('');
+            
+            try {
+            await onSubmit(prompt);
+            setPrompt('');
+            onClose();
+            } catch (err) {
+            console.error(err);
+            setError('The magic failed! Please try again.');
+            } finally {
+            setIsLoading(false);
+            }
+        };
+
+        const isCreate = mode === 'create';
+        const themeColor = isCreate ? 'sky' : 'amber';
+        const themeBg = isCreate ? 'bg-sky-500' : 'bg-amber-500';
+        const themeHover = isCreate ? 'hover:bg-sky-600' : 'hover:bg-amber-600';
+        const themeLight = isCreate ? 'bg-sky-100' : 'bg-amber-100';
+        const themeText = isCreate ? 'text-sky-600' : 'text-amber-600';
+
+        return (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-sm p-4 font-sans">
+            <div className={`bg-white rounded-3xl shadow-2xl w-full max-w-lg flex flex-col border-4 ${isCreate ? 'border-sky-100' : 'border-amber-100'} animate-in fade-in zoom-in duration-200 scale-95 sm:scale-100 overflow-hidden`}>
+                
+                <div className={`flex items-center justify-between p-6 border-b ${isCreate ? 'border-sky-50 bg-gradient-to-r from-sky-50 to-blue-50' : 'border-amber-50 bg-gradient-to-r from-amber-50 to-orange-50'}`}>
+                <div className="flex items-center gap-3">
+                    <div className={`p-2 rounded-xl ${themeLight} ${themeText}`}>
+                        {isCreate ? <Wand2 size={24} strokeWidth={2.5} /> : <Hammer size={24} strokeWidth={2.5} />}
+                    </div>
+                    <div>
+                        <h2 className="text-xl font-extrabold text-slate-800">
+                            {isCreate ? 'New Build' : 'Rebuild blocks'}
+                        </h2>
+                        <p className={`text-xs font-bold uppercase tracking-wide ${isCreate ? 'text-sky-400' : 'text-amber-400'}`}>
+                            POWERED BY GEMINI 3
+                        </p>
+                    </div>
+                </div>
+                <button 
+                    onClick={!isLoading ? onClose : undefined}
+                    className="p-2 rounded-xl bg-white/50 text-slate-400 hover:bg-white hover:text-slate-700 transition-colors disabled:opacity-50"
+                    disabled={isLoading}
+                >
+                    <X size={24} strokeWidth={3} />
+                </button>
+                </div>
+
+                <div className="p-6 bg-white">
+                <p className="text-slate-600 font-semibold mb-4">
+                    {isCreate 
+                        ? "What new creation should we build?" 
+                        : "How should we rebuild the current voxels?"}
+                </p>
+                
+                <form onSubmit={handleSubmit}>
+                    <textarea 
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    placeholder={isCreate 
+                        ? "e.g., A medieval castle, a giant robot, a fruit basket..." 
+                        : "e.g., Turn it into a car, make a pyramid, build a smiley face..."}
+                    disabled={isLoading}
+                    className={`w-full h-32 resize-none bg-slate-50 border-2 border-slate-200 rounded-xl p-4 font-medium text-slate-700 focus:outline-none focus:ring-4 transition-all placeholder:text-slate-400 mb-4 ${isCreate ? 'focus:border-sky-400 focus:ring-sky-100' : 'focus:border-amber-400 focus:ring-amber-100'}`}
+                    autoFocus
+                    />
+
+                    {error && (
+                    <div className="mb-4 p-3 rounded-xl bg-rose-50 text-rose-600 text-sm font-bold flex items-center gap-2">
+                        <X size={16} /> {error}
+                    </div>
+                    )}
+
+                    <div className="flex justify-end">
+                    <button 
+                        type="submit"
+                        disabled={!prompt.trim() || isLoading}
+                        className={`
+                        flex items-center gap-2 px-6 py-3 rounded-xl font-bold text-white text-sm transition-all
+                        ${isLoading 
+                            ? 'bg-slate-200 text-slate-400 cursor-wait' 
+                            : `${themeBg} ${themeHover} shadow-lg active:scale-95`}
+                        `}
+                    >
+                        {isLoading ? (
+                        <>
+                            <Loader2 size={18} className="animate-spin" />
+                            Thinking...
+                        </>
+                        ) : (
+                        <>
+                            <Sparkles size={18} fill="currentColor" />
+                            Generate
+                        </>
+                        )}
+                    </button>
+                    </div>
+                </form>
+                </div>
+            </div>
+            </div>
+        );
+    };
+
+    const LOADING_MESSAGES = [
+        "Crafting voxels...",
+        "Designing structure...",
+        "Calculating physics...",
+        "Mixing colors...",
+        "Assembling geometry...",
+        "Applying polish..."
+    ];
+
+    const UIOverlay = ({
+        voxelCount,
+        appState,
+        isAutoRotate,
+        isGenerating,
+        onDismantle,
+        onRestore,
+        onToggleRotation,
+    }) => {
+        const isStable = appState === AppState.STABLE;
+        const isDismantling = appState === AppState.DISMANTLING;
+        const isRebuilding = appState === AppState.REBUILDING;
+        
+        const [loadingMsgIndex, setLoadingMsgIndex] = useState(0);
+
+        useEffect(() => {
+            if (isGenerating) {
+                const interval = setInterval(() => {
+                    setLoadingMsgIndex((prev) => (prev + 1) % LOADING_MESSAGES.length);
+                }, 2000);
+                return () => clearInterval(interval);
+            } else {
+                setLoadingMsgIndex(0);
+            }
+        }, [isGenerating]);
+        
+        return (
+            <div className="absolute top-0 left-0 w-full h-full pointer-events-none select-none">
+            
+            <div className="absolute top-6 left-6 pointer-events-auto">
+                <div className="group flex items-center gap-3 px-5 py-3 bg-white/80 backdrop-blur-md shadow-[0_8px_30px_rgb(0,0,0,0.04)] rounded-2xl border border-white/60 hover:scale-105 transition-all duration-300 cursor-default">
+                    <div className="p-2 bg-indigo-50 rounded-lg group-hover:bg-indigo-100 transition-colors shadow-sm">
+                        <Box size={20} className="text-indigo-500" strokeWidth={2.5} />
+                    </div>
+                    <div className="flex flex-col leading-none">
+                        <span className="text-[10px] font-extrabold text-slate-400 tracking-wider uppercase mb-1">Total Voxels</span>
+                        <span className="font-black text-slate-700 text-xl font-mono tracking-tight">
+                            {isGenerating ? '---' : voxelCount.toLocaleString()}
+                        </span>
+                    </div>
+                </div>
+            </div>
+
+            <div className="absolute top-6 right-6 pointer-events-auto">
+                <button 
+                    onClick={onToggleRotation}
+                    className={`p-3 rounded-2xl transition-all shadow-[0_8px_30px_rgb(0,0,0,0.04)] border ${isAutoRotate ? 'bg-indigo-50 text-indigo-600 border-indigo-200 ring-2 ring-indigo-100' : 'bg-white/80 backdrop-blur-md text-slate-400 border-white/60 hover:text-slate-600 hover:scale-105'}`}
+                    title={isAutoRotate ? "Pause Rotation" : "Play Rotation"}
+                >
+                    {isAutoRotate ? <Pause size={20} fill="currentColor" /> : <Play size={20} fill="currentColor" />}
+                </button>
+            </div>
+
+            {isGenerating && (
+                <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-white/60 backdrop-blur-sm animate-in fade-in duration-500">
+                    <div className="bg-white p-8 rounded-3xl shadow-2xl flex flex-col items-center gap-4 border-4 border-indigo-50">
+                        <Loader2 size={48} className="text-indigo-500 animate-spin" />
+                        <div className="text-xl font-bold text-slate-700 animate-pulse">
+                            {LOADING_MESSAGES[loadingMsgIndex]}
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            <div className={`
+                absolute inset-0 flex items-center justify-center pointer-events-none z-10
+                transition-all duration-1000 ease-out transform
+                ${isDismantling ? 'opacity-100 scale-100 translate-y-[-10%]' : 'opacity-0 scale-50 translate-y-10'}
+            `}>
+                <div className="text-center relative">
+                    <h1 className="text-5xl md:text-8xl font-black text-transparent bg-clip-text bg-gradient-to-r from-red-600 via-orange-500 to-yellow-500 drop-shadow-2xl tracking-tighter transform -rotate-2 filter">
+                        WIN INSTANT SUCCESS
+                    </h1>
+                    <p className="text-xl md:text-3xl font-extrabold text-slate-500/80 mt-4 tracking-[0.2em] text-right mr-2 transform rotate-0">
+                        —— YG
+                    </p>
+                </div>
+            </div>
+
+            <div className="absolute bottom-10 left-0 w-full flex justify-center pointer-events-none">
+                <div className="pointer-events-auto transform transition-all duration-300 hover:scale-105 active:scale-95">
+                    {isStable ? (
+                        <button
+                            onClick={onDismantle}
+                            className="
+                                group relative flex items-center gap-3 px-8 py-4 
+                                bg-gradient-to-b from-rose-500 to-rose-600 text-white 
+                                rounded-2xl shadow-[0_20px_50px_rgba(225,29,72,0.3)]
+                                border-t border-rose-400
+                                border-b-[6px] border-rose-800
+                                active:border-b-0 active:translate-y-[6px] active:shadow-none
+                                transition-all
+                            "
+                        >
+                            <div className="p-2 bg-white/20 rounded-xl group-hover:rotate-12 transition-transform">
+                                <Sparkles size={28} strokeWidth={2.5} />
+                            </div>
+                            <div className="flex flex-col items-start">
+                                <span className="text-xl font-black uppercase tracking-wide text-shadow-sm">Bloom</span>
+                            </div>
+                        </button>
+                    ) : (
+                        <button
+                            onClick={isRebuilding ? undefined : onRestore}
+                            disabled={isRebuilding}
+                            className={`
+                                group relative flex items-center gap-3 px-8 py-4 
+                                rounded-2xl shadow-[0_20px_50px_rgba(16,185,129,0.3)]
+                                border-t 
+                                border-b-[6px] 
+                                transition-all
+                                ${isRebuilding 
+                                    ? 'bg-slate-400 border-slate-500 border-b-slate-600 cursor-not-allowed text-slate-100 shadow-none' 
+                                    : 'bg-gradient-to-b from-emerald-500 to-emerald-600 border-emerald-400 border-b-emerald-800 text-white active:border-b-0 active:translate-y-[6px] active:shadow-none'}
+                            `}
+                        >
+                            <div className={`p-2 bg-white/20 rounded-xl ${isRebuilding ? 'animate-spin' : 'group-hover:-rotate-180 transition-transform duration-500'}`}>
+                                {isRebuilding ? <Loader2 size={28} /> : <RotateCcw size={28} strokeWidth={2.5} />}
+                            </div>
+                            <div className="flex flex-col items-start">
+                                <span className="text-xl font-black uppercase tracking-wide text-shadow-sm">
+                                    {isRebuilding ? 'Restoring...' : 'Restore'}
+                                </span>
+                            </div>
+                        </button>
+                    )}
+                </div>
+            </div>
+
+            </div>
+        );
+    };
+
+    const WelcomeScreen = ({ visible }) => {
+        return (
+            <div className={`
+                absolute top-24 left-0 w-full pointer-events-none flex justify-center z-10 select-none
+                transition-all duration-500 ease-out transform font-sans
+                ${visible ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-8'}
+            `}>
+            <div className="text-center flex flex-col items-center gap-4 bg-slate-50/80 backdrop-blur-md p-8 rounded-3xl border border-slate-200 shadow-lg">
+                <div>
+                    <h1 className="text-4xl font-black text-slate-800 uppercase tracking-widest mb-2">
+                        Voxel Toy Box
+                    </h1>
+                    <div className="text-sm font-extrabold text-indigo-600 uppercase tracking-[0.3em]">
+                        Powered by Gemini 3
+                    </div>
+                </div>
+                
+                <div className="space-y-3 mt-2">
+                    <p className="text-lg font-bold text-slate-700">Build amazing voxel models</p>
+                    <p className="text-lg font-bold text-slate-700">Break them down and rebuild them</p>
+                    <p className="text-lg font-bold text-slate-700">Share your creations with friends</p>
+                </div>
+            </div>
+            </div>
+        );
+    };
+
+    // --- APP ---
+    const App = () => {
+        const containerRef = useRef(null);
+        const engineRef = useRef(null);
+        
+        const [appState, setAppState] = useState(AppState.STABLE);
+        const [voxelCount, setVoxelCount] = useState(0);
+        
+        const [isJsonModalOpen, setIsJsonModalOpen] = useState(false);
+        const [jsonModalMode, setJsonModalMode] = useState('view');
+        
+        const [isPromptModalOpen, setIsPromptModalOpen] = useState(false);
+        const [promptMode, setPromptMode] = useState('create');
+        
+        const [isGenerating, setIsGenerating] = useState(false);
+        
+        const [jsonData, setJsonData] = useState('');
+        const [isAutoRotate, setIsAutoRotate] = useState(true);
+
+        const [currentBaseModel, setCurrentBaseModel] = useState('Pony');
+        const [customBuilds, setCustomBuilds] = useState([]);
+        
+        const [customRebuilds, setCustomRebuilds] = useState([]);
+
+        useEffect(() => {
+            if (!containerRef.current) return;
+
+            const engine = new VoxelEngine(
+                containerRef.current,
+                (newState) => setAppState(newState),
+                (count) => setVoxelCount(count)
+            );
+
+            engineRef.current = engine;
+
+            engine.loadInitialModel(Generators.Pony());
+
+            const handleResize = () => engine.handleResize();
+            window.addEventListener('resize', handleResize);
+
+            return () => {
+                window.removeEventListener('resize', handleResize);
+                engine.cleanup();
+            };
+        }, []);
+
+        const handleDismantle = () => {
+            engineRef.current?.dismantle();
+        };
+
+        const handleNewScene = (type) => {
+            const generator = Generators[type];
+            if (generator && engineRef.current) {
+                engineRef.current.loadInitialModel(generator());
+                setCurrentBaseModel(type);
+            }
+        };
+
+        const handleSelectCustomBuild = (model) => {
+            if (engineRef.current) {
+                engineRef.current.loadInitialModel(model.data);
+                setCurrentBaseModel(model.name);
+            }
+        };
+
+        const handleRestore = () => {
+            engineRef.current?.rebuildOriginal();
+        };
+
+        const handleShowJson = () => {
+            if (engineRef.current) {
+                setJsonData(engineRef.current.getJsonData());
+                setJsonModalMode('view');
+                setIsJsonModalOpen(true);
+            }
+        };
+
+        const handleImportClick = () => {
+            setJsonModalMode('import');
+            setIsJsonModalOpen(true);
+        };
+
+        const handleJsonImport = (jsonStr) => {
+            try {
+                const rawData = JSON.parse(jsonStr);
+                if (!Array.isArray(rawData)) throw new Error("JSON must be an array");
+
+                const voxelData = rawData.map((v) => {
+                    let colorVal = v.c || v.color;
+                    let colorInt = 0xCCCCCC;
+
+                    if (typeof colorVal === 'string') {
+                        if (colorVal.startsWith('#')) colorVal = colorVal.substring(1);
+                        colorInt = parseInt(colorVal, 16);
+                    } else if (typeof colorVal === 'number') {
+                        colorInt = colorVal;
+                    }
+
+                    return {
+                        x: Number(v.x) || 0,
+                        y: Number(v.y) || 0,
+                        z: Number(v.z) || 0,
+                        color: isNaN(colorInt) ? 0xCCCCCC : colorInt
+                    };
+                });
+                
+                if (engineRef.current) {
+                    engineRef.current.loadInitialModel(voxelData);
+                    setCurrentBaseModel('Imported Build');
+                }
+            } catch (e) {
+                console.error("Failed to import JSON", e);
+                alert("Failed to import JSON. Please ensure the format is correct.");
+            }
+        };
+
+        const openPrompt = (mode) => {
+            setPromptMode(mode);
+            setIsPromptModalOpen(true);
+        }
+        
+        const handleToggleRotation = () => {
+            const newState = !isAutoRotate;
+            setIsAutoRotate(newState);
+            if (engineRef.current) {
+                engineRef.current.setAutoRotate(newState);
+            }
+        }
+
+        const handlePromptSubmit = async (prompt) => {
+            const apiKey = (typeof process !== 'undefined' && process.env) ? process.env.API_KEY : undefined;
+            if (!apiKey) {
+                alert("API Key not found. Please configure process.env.API_KEY.");
+                throw new Error("API Key not found");
+            }
+
+            setIsGenerating(true);
+            setIsPromptModalOpen(false);
+
+            try {
+                const ai = new GoogleGenAI({ apiKey });
+                const model = 'gemini-3-pro-preview';
+                
+                let systemContext = "";
+                if (promptMode === 'morph' && engineRef.current) {
+                    const availableColors = engineRef.current.getUniqueColors().join(', ');
+                    systemContext = `
+                        CONTEXT: You are re-assembling an existing pile of lego-like voxels.
+                        The current pile consists of these colors: [${availableColors}].
+                        TRY TO USE THESE COLORS if they fit the requested shape.
+                        If the requested shape absolutely requires different colors, you may use them, but prefer the existing palette to create a "rebuilding" effect.
+                        The model should be roughly the same volume as the previous one.
+                    `;
+                } else {
+                    systemContext = `
+                        CONTEXT: You are creating a brand new voxel art scene from scratch.
+                        Be creative with colors.
+                    `;
+                }
+
+                const response = await ai.models.generateContent({
+                    model,
+                    contents: `
+                            ${systemContext}
+                            
+                            Task: Generate a 3D voxel art model of: "${prompt}".
+                            
+                            Strict Rules:
+                            1. Use approximately 150 to 600 voxels.
+                            2. The model must be centered at x=0, z=0.
+                            3. The bottom of the model must be at y=0 or slightly higher.
+                            4. Ensure the structure is physically plausible (connected).
+                            5. Coordinates should be integers.
+                            
+                            Return ONLY a JSON array of objects.`,
+                    config: {
+                        responseMimeType: "application/json",
+                        responseSchema: {
+                            type: Type.ARRAY,
+                            items: {
+                                type: Type.OBJECT,
+                                properties: {
+                                    x: { type: Type.INTEGER },
+                                    y: { type: Type.INTEGER },
+                                    z: { type: Type.INTEGER },
+                                    color: { type: Type.STRING, description: "Hex color code e.g. #FF5500" }
+                                },
+                                required: ["x", "y", "z", "color"]
+                            }
+                        }
+                    }
+                });
+
+                if (response.text) {
+                    const rawData = JSON.parse(response.text);
+                    
+                    const voxelData = rawData.map((v) => {
+                        let colorStr = v.color;
+                        if (colorStr.startsWith('#')) colorStr = colorStr.substring(1);
+                        const colorInt = parseInt(colorStr, 16);
+                        
+                        return {
+                            x: v.x,
+                            y: v.y,
+                            z: v.z,
+                            color: isNaN(colorInt) ? 0xCCCCCC : colorInt
+                        };
+                    });
+
+                    if (engineRef.current) {
+                        if (promptMode === 'create') {
+                            engineRef.current.loadInitialModel(voxelData);
+                            setCustomBuilds(prev => [...prev, { name: prompt, data: voxelData }]);
+                            setCurrentBaseModel(prompt);
+                        } else {
+                            engineRef.current.rebuild(voxelData);
+                            setCustomRebuilds(prev => [...prev, { 
+                                name: prompt, 
+                                data: voxelData,
+                                baseModel: currentBaseModel 
+                            }]);
+                        }
+                    }
+                }
+            } catch (err) {
+                console.error("Generation failed", err);
+                alert("Oops! Something went wrong generating the model.");
+            } finally {
+                setIsGenerating(false);
+            }
+        };
+
+        return (
+            <div className="relative w-full h-screen bg-gradient-to-br from-red-50 via-orange-50 to-amber-100 overflow-hidden">
+                <div className="absolute inset-0 flex flex-col items-center justify-start pt-32 sm:pt-20 pointer-events-none select-none overflow-hidden z-0">
+                    <div className="relative flex flex-col items-center justify-center opacity-40">
+                        <h1 className="text-[25vw] sm:text-[20vw] font-black text-red-600/10 leading-none tracking-tighter mix-blend-multiply">
+                        2026
+                        </h1>
+                        <div className="text-sm sm:text-3xl font-bold text-red-500/30 tracking-[0.3em] sm:tracking-[0.8em] uppercase -mt-4 sm:-mt-12 text-center w-full px-4">
+                        YEAR OF SWEET PONY
+                        </div>
+                    </div>
+                </div>
+
+                <div ref={containerRef} className="absolute inset-0 z-0" />
+                
+                <UIOverlay 
+                    voxelCount={voxelCount}
+                    appState={appState}
+                    customBuilds={customBuilds}
+                    isAutoRotate={isAutoRotate}
+                    isGenerating={isGenerating}
+                    onDismantle={handleDismantle}
+                    onRestore={handleRestore}
+                    onNewScene={handleNewScene}
+                    onSelectCustomBuild={handleSelectCustomBuild}
+                    onPromptCreate={() => openPrompt('create')}
+                    onImportJson={handleImportClick}
+                    onToggleRotation={handleToggleRotation}
+                />
+
+                <JsonModal 
+                    isOpen={isJsonModalOpen}
+                    onClose={() => setIsJsonModalOpen(false)}
+                    data={jsonData}
+                    isImport={jsonModalMode === 'import'}
+                    onImport={handleJsonImport}
+                />
+
+                <PromptModal
+                    isOpen={isPromptModalOpen}
+                    mode={promptMode}
+                    onClose={() => setIsPromptModalOpen(false)}
+                    onSubmit={handlePromptSubmit}
+                />
+            </div>
+        );
+    };
+
+    // --- MOUNT ---
+    const rootElement = document.getElementById('root');
+    if (!rootElement) {
+        throw new Error("Could not find root element to mount to");
+    }
+
+    const root = ReactDOM.createRoot(rootElement);
+    root.render(
+        <React.StrictMode>
+            <App />
+        </React.StrictMode>
+    );
+    </script>
+  <script type="module" src="/index.tsx"></script>
+</body>
+</html>
